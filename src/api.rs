@@ -1,0 +1,312 @@
+//! Talks to Cloak.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use ureq::Agent;
+
+use crate::project::Project;
+
+const DEFAULT_URL: &str = "https://cloakapp.dev";
+
+/// What Cloak said no to. Codes are its own, like `forbidden`.
+#[derive(Debug)]
+pub struct Refused {
+    pub code: String,
+    /// Which Cloak said so.
+    pub url: String,
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.code == "signed_out" {
+            let url = &self.url;
+            return write!(f, "You are not signed in to {url}. Run `cloak login`.");
+        }
+        f.write_str(match self.code.as_str() {
+            "forbidden" => "You do not have access to do this. Contact a workspace owner or admin.",
+            "not_found" => "Not found. Run `cloak setup` if you are no longer in this workspace.",
+            "suspended" => {
+                "Access to this workspace is suspended. Contact the workspace owner to restore it."
+            }
+            "passkey_required" => {
+                "This workspace requires a passkey. Add one on the website, then try again."
+            }
+            "secret_limit" => "The Free plan includes 20 secrets. Upgrade to Pro to add more.",
+            "invalid" => {
+                "Names can contain letters, numbers and underscores, and cannot start with a \
+                 number. Values can be up to 64 KB, and an import up to 500 secrets."
+            }
+            "too_large" => "This is too large. Import up to 1 MB at a time.",
+            "too_many" => "Too many attempts. Try again later.",
+            "request_gone" => "The request was denied or has expired. Run `cloak login` again.",
+            _ => "An unexpected error occurred. Try again.",
+        })
+    }
+}
+
+impl std::error::Error for Refused {}
+
+#[derive(Deserialize)]
+pub struct Me {
+    pub email: String,
+    pub workspaces: Vec<Workspace>,
+}
+
+#[derive(Deserialize)]
+pub struct Workspace {
+    pub id: String,
+    pub name: String,
+    pub suspended: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SignIn {
+    pub code: String,
+    pub secret: String,
+    pub url: String,
+    pub expires_in: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Secret {
+    pub id: String,
+    pub name: String,
+    pub version: Option<u32>,
+    pub is_set: bool,
+}
+
+pub struct Api {
+    agent: Agent,
+    pub url: String,
+    token: Option<String>,
+}
+
+impl Api {
+    pub fn new(token: Option<String>) -> Result<Self> {
+        let agent = Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(30)))
+            // The API never redirects. Following one could send a login somewhere else.
+            .max_redirects(0)
+            .user_agent(concat!("cloak-cli/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .into();
+        Ok(Self {
+            agent,
+            url: base_url()?,
+            token,
+        })
+    }
+
+    pub fn with_token(self, token: String) -> Self {
+        Self {
+            token: Some(token),
+            ..self
+        }
+    }
+
+    fn send<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<T> {
+        let mut request = ureq::http::Request::builder()
+            .method(method)
+            .uri(format!("{}/api{path}", self.url));
+        if let Some(token) = &self.token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let sent = match body {
+            Some(json) => self.agent.run(
+                request
+                    .header("content-type", "application/json")
+                    .body(json.to_string())?,
+            ),
+            None => self.agent.run(request.body(())?),
+        };
+        let mut response = sent.with_context(|| {
+            format!(
+                "Could not connect to {}. Check your network and try again",
+                self.url
+            )
+        })?;
+        let status = response.status();
+        let text = response
+            .body_mut()
+            .with_config()
+            .limit(64 * 1024 * 1024)
+            .read_to_string()
+            .context("The connection to Cloak was interrupted")?;
+        if status.is_success() {
+            // Without the reason, as it can quote what was received.
+            return serde_json::from_str(&text)
+                .map_err(|_| anyhow::anyhow!("Cloak sent an unexpected reply. Update `cloak`."));
+        }
+        let code = serde_json::from_str::<Value>(&text)
+            .ok()
+            .and_then(|reply| Some(reply.get("error")?.as_str()?.to_owned()))
+            .unwrap_or_default();
+        Err(self.refused(&code))
+    }
+
+    pub fn refused(&self, code: &str) -> anyhow::Error {
+        Refused {
+            code: code.to_owned(),
+            url: self.url.clone(),
+        }
+        .into()
+    }
+
+    pub fn start_sign_in(&self, name: &str) -> Result<SignIn> {
+        self.send("POST", "/computer-sign-in", Some(&json!({ "name": name })))
+    }
+
+    /// The login once someone approved it, or `None` while they haven't.
+    pub fn finish_sign_in(&self, secret: &str) -> Result<Option<String>> {
+        #[derive(Deserialize)]
+        struct Reply {
+            token: Option<String>,
+        }
+        let reply: Reply = self.send(
+            "POST",
+            "/computer-sign-in/finish",
+            Some(&json!({ "secret": secret })),
+        )?;
+        Ok(reply.token)
+    }
+
+    pub fn sign_out(&self) -> Result<()> {
+        self.send("DELETE", "/computers/current", None)
+            .map(|_: Value| ())
+    }
+
+    pub fn me(&self) -> Result<Me> {
+        self.send("GET", "/me", None)
+    }
+
+    pub fn values(&self, project: &Project) -> Result<BTreeMap<String, String>> {
+        #[derive(Deserialize)]
+        struct Reply {
+            values: BTreeMap<String, String>,
+        }
+        let reply: Reply = self.send("GET", &format!("{}/values", secrets_path(project)), None)?;
+        Ok(reply.values)
+    }
+
+    pub fn secrets(&self, project: &Project) -> Result<Vec<Secret>> {
+        #[derive(Deserialize)]
+        struct Reply {
+            secrets: Option<Vec<Secret>>,
+        }
+        let reply: Reply = self.send("GET", &secrets_path(project), None)?;
+        // It answers without a list when there's no access to the environment.
+        reply.secrets.ok_or_else(|| self.refused("forbidden"))
+    }
+
+    pub fn value(&self, project: &Project, secret: &Secret, version: u32) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Reply {
+            value: String,
+        }
+        let Project {
+            workspace,
+            environment,
+        } = project;
+        let id = &secret.id;
+        let reply: Reply = self.send(
+            "GET",
+            &format!(
+                "/workspaces/{workspace}/projects/main/secrets/{id}/{environment}/versions/{version}"
+            ),
+            None,
+        )?;
+        Ok(reply.value)
+    }
+
+    /// Sets values, and returns how many are different now.
+    pub fn set(&self, project: &Project, values: &[(String, String)]) -> Result<usize> {
+        #[derive(Deserialize)]
+        struct Reply {
+            changed: usize,
+        }
+        let values: Vec<Value> = values
+            .iter()
+            .map(|(name, value)| json!({ "name": name, "value": value }))
+            .collect();
+        let reply: Reply = self.send(
+            "POST",
+            &secrets_path(project),
+            Some(&json!({ "values": values, "replace": true })),
+        )?;
+        Ok(reply.changed)
+    }
+}
+
+fn secrets_path(
+    Project {
+        workspace,
+        environment,
+    }: &Project,
+) -> String {
+    format!("/workspaces/{workspace}/projects/main/{environment}")
+}
+
+/// Which Cloak to use. Only from the person's own environment, never from a folder's
+/// `cloak.toml`: a downloaded project could send their login somewhere else.
+fn base_url() -> Result<String> {
+    let url = std::env::var("CLOAK_URL").unwrap_or_else(|_| DEFAULT_URL.into());
+    let url = url.trim_end_matches('/');
+    if !is_safe(url) {
+        bail!("CLOAK_URL must start with https://, except for this computer");
+    }
+    Ok(url.to_owned())
+}
+
+fn is_safe(url: &str) -> bool {
+    if url.starts_with("https://") {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let host = rest.split('/').next().unwrap_or_default();
+    let (host, port) = host.rsplit_once(':').unwrap_or((host, "80"));
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]") && port.parse::<u16>().is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_safe;
+
+    #[test]
+    fn only_this_computer_goes_without_https() {
+        for url in [
+            "https://cloakapp.dev",
+            "http://localhost:3000",
+            "http://127.0.0.1",
+            "http://[::1]:8787",
+        ] {
+            assert!(is_safe(url), "{url}");
+        }
+        for url in [
+            "http://cloakapp.dev",
+            "http://localhost.evil.example",
+            "http://localhost:3000@evil.example",
+            "http://localhost@evil.example:80",
+            "ftp://localhost",
+            "cloakapp.dev",
+            "",
+        ] {
+            assert!(!is_safe(url), "{url}");
+        }
+    }
+}
