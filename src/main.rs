@@ -14,8 +14,8 @@ use std::process::{Command, ExitCode};
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
-use crate::api::{Api, Workspace};
-use crate::project::{Environment, FILE, Project, is_id};
+use crate::api::{Api, Saved, Workspace};
+use crate::project::{Environment, FILE, Place, Project, is_id};
 use crate::ui::{Style, paint};
 
 /// Run programs with secrets from Cloak
@@ -41,7 +41,7 @@ enum Action {
         /// Name or id of the workspace, instead of choosing it
         #[arg(short, long)]
         workspace: Option<String>,
-        /// Environment, instead of choosing it
+        /// Environment, instead of choosing it. Also as dev, stg or prod
         #[arg(short, long = "env", value_name = "ENVIRONMENT")]
         environment: Option<Environment>,
     },
@@ -56,26 +56,31 @@ enum Action {
     /// List secrets by name
     Secrets {
         #[command(flatten)]
-        from: From,
+        at: At,
     },
     /// Print a secret's value
     Get {
         #[command(flatten)]
-        from: From,
+        at: At,
         name: String,
     },
     /// Set secrets, as NAME=VALUE or typed in
+    ///
+    /// In development they are set only for you. Add --env dev to set them for everyone.
     Set {
         #[command(flatten)]
-        from: From,
+        at: At,
         /// With only a name, the value is typed in or read from standard input
         #[arg(required = true, value_name = "NAME[=VALUE]")]
         secrets: Vec<String>,
     },
     /// Import secrets from a .env file
+    ///
+    /// In development they are imported only for you. Add --env dev to import them for
+    /// everyone.
     Import {
         #[command(flatten)]
-        from: From,
+        at: At,
         #[arg(default_value = ".env")]
         file: PathBuf,
     },
@@ -85,11 +90,43 @@ enum Action {
 #[derive(Args)]
 struct From {
     /// Name or id of the workspace to use instead of this folder's. Needs --env
-    #[arg(short, long, requires = "environment")]
+    #[arg(short, long, requires = "place")]
     workspace: Option<String>,
-    /// Environment to use instead of this folder's
-    #[arg(short, long = "env", value_name = "ENVIRONMENT")]
+    /// Environment to use instead of this folder's. Also as dev, stg or prod
+    #[arg(short, long = "env", value_name = "ENVIRONMENT", group = "place")]
     environment: Option<Environment>,
+}
+
+/// For everything but starting programs, which always get their own values with the rest.
+#[derive(Args)]
+struct At {
+    #[command(flatten)]
+    from: From,
+    /// Only your own values for development, also where this folder uses another environment
+    #[arg(long, group = "place")]
+    mine: bool,
+}
+
+impl At {
+    /// In development that's someone's own, unless they named the environment. Nobody should
+    /// change what the whole team uses by leaving something out.
+    fn place(&self, api: &Api) -> Result<Place> {
+        let From {
+            workspace,
+            environment,
+        } = &self.from;
+        let project = From {
+            workspace: workspace.clone(),
+            environment: if self.mine {
+                Some(Environment::Development)
+            } else {
+                *environment
+            },
+        }
+        .project(api)?;
+        let own = environment.is_none() && project.environment == Environment::Development;
+        Ok(Place { project, own })
+    }
 }
 
 impl From {
@@ -125,10 +162,10 @@ fn main() -> ExitCode {
             Ok(code) => return code,
             Err(error) => Err(error),
         },
-        Action::Secrets { from } => list(&from),
-        Action::Get { from, name } => get(&from, &name),
-        Action::Set { from, secrets } => set(&from, &secrets),
-        Action::Import { from, file } => import(&from, &file),
+        Action::Secrets { at } => list(&at),
+        Action::Get { at, name } => get(&at, &name),
+        Action::Set { at, secrets } => set(&at, &secrets),
+        Action::Import { at, file } => import(&at, &file),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,
@@ -171,9 +208,16 @@ fn setup(wanted: Option<&str>, environment: Option<Environment>) -> Result<()> {
         &workspaces[ui::pick("Workspace", &options, start.unwrap_or_default())?]
     };
     let environment = if let Some(environment) = environment {
+        if !workspace.has(environment) {
+            bail!(
+                "You do not have access to {environment} in {}. Contact a workspace owner or admin.",
+                workspace.name
+            );
+        }
         environment
     } else {
-        let all = Environment::value_variants();
+        let mut all = Environment::value_variants().to_vec();
+        all.retain(|environment| workspace.has(*environment));
         let start = all
             .iter()
             .position(|e| now.as_ref().is_some_and(|now| now.environment == *e));
@@ -248,9 +292,10 @@ fn start(command: &mut Command) -> io::Result<ExitCode> {
     std::process::exit(code)
 }
 
-fn list(from: &From) -> Result<()> {
+fn list(at: &At) -> Result<()> {
     let api = login::signed_in()?;
-    let secrets = api.secrets(&from.project(&api)?)?;
+    let mut secrets = api.secrets(&at.place(&api)?)?;
+    secrets.retain(|secret| secret.is_own || !at.mine);
     if secrets.is_empty() {
         // Not among the names, for whatever reads those.
         eprintln!("No secrets. Add one with `cloak set` or `cloak import`.");
@@ -258,6 +303,10 @@ fn list(from: &From) -> Result<()> {
     for secret in secrets {
         let name = &secret.name;
         match (*ui::FANCY, secret.is_set) {
+            (true, true) if secret.is_own && !at.mine => {
+                let only = paint(Style::Grey, "(only you)");
+                println!("{} {name} {only}", paint(Style::Green, "●"));
+            }
             (true, true) => println!("{} {name}", paint(Style::Green, "●")),
             (true, false) => println!("{}", paint(Style::Grey, format!("○ {name}   no value"))),
             (false, true) => println!("{name}"),
@@ -267,21 +316,45 @@ fn list(from: &From) -> Result<()> {
     Ok(())
 }
 
-fn get(from: &From, name: &str) -> Result<()> {
+/// The value programs get: someone's own, or else the shared one, if they may read it.
+fn get(at: &At, name: &str) -> Result<()> {
     let api = login::signed_in()?;
-    let project = from.project(&api)?;
-    let secrets = api.secrets(&project)?;
-    let secret = secrets.iter().find(|s| s.name == name && s.is_set);
-    let Some((secret, version)) = secret.and_then(|s| Some((s, s.version?))) else {
-        bail!("{name} has no value in {}.", project.environment);
-    };
-    println!("{}", api.value(&project, secret, version)?);
-    Ok(())
+    let mut place = at.place(&api)?;
+    loop {
+        let secrets = api.secrets(&place)?;
+        let Some(secret) = secrets.iter().find(|s| s.name == name && s.is_set) else {
+            bail!("{name} has no value in {}.", place.project.environment);
+        };
+        if let Some(version) = secret.version {
+            println!("{}", api.value(&place, secret, version)?);
+            return Ok(());
+        }
+        if at.mine {
+            bail!("You have no value of your own for {name}.");
+        }
+        if !place.own {
+            bail!(
+                "{name} is a shared value. Programs get it from `cloak run`, but you cannot read it."
+            );
+        }
+        place.own = false;
+    }
 }
 
-fn set(from: &From, secrets: &[String]) -> Result<()> {
+/// Where values ended up, in words.
+fn where_to(place: &Place, saved: &Saved) -> String {
+    let environment = place.project.environment;
+    let only = if place.own || saved.is_personal {
+        " (only you)"
+    } else {
+        ""
+    };
+    paint(environment.style(), format!("{environment}{only}")).to_string()
+}
+
+fn set(at: &At, secrets: &[String]) -> Result<()> {
     let api = login::signed_in()?;
-    let project = from.project(&api)?;
+    let place = at.place(&api)?;
     let values = match secrets {
         [name] if !name.contains('=') => vec![(name.clone(), read_value(name)?)],
         _ => secrets
@@ -292,39 +365,40 @@ fn set(from: &From, secrets: &[String]) -> Result<()> {
             // Without repeating it: the part that's wrong may well be a value.
             .context("Write several secrets as NAME=VALUE NAME=VALUE.")?,
     };
-    let changed = api.set(&project, &values)?;
-    let environment = paint(project.environment.style(), project.environment);
+    let saved = api.set(&place, &values)?;
+    let (changed, to) = (saved.changed, where_to(&place, &saved));
     match &values[..] {
         [(name, _)] => {
             let name = paint(Style::Bold, name);
             let is = if changed == 0 { "unchanged" } else { "set" };
-            ui::success(format!("{name} is {is} in {environment}"));
+            ui::success(format!("{name} is {is} in {to}"));
         }
         _ => ui::success(format!(
-            "Set {} secrets in {environment}, {changed} changed",
+            "Set {} secrets in {to}, {changed} changed",
             values.len()
         )),
     }
     Ok(())
 }
 
-fn import(from: &From, file: &Path) -> Result<()> {
+fn import(at: &At, file: &Path) -> Result<()> {
     let api = login::signed_in()?;
-    let project = from.project(&api)?;
+    let place = at.place(&api)?;
     let text = std::fs::read_to_string(file)
         .with_context(|| format!("Could not read {}", file.display()))?;
     let values = env_file::parse(&text);
     if values.is_empty() {
         bail!("{} contains no secrets.", file.display());
     }
-    let changed = api.set(&project, &values)?;
+    let saved = api.set(&place, &values)?;
     ui::success(format!(
-        "Imported {} to {}, {changed} changed",
+        "Imported {} to {}, {} changed",
         match values.len() {
             1 => "1 secret".to_owned(),
             count => format!("{count} secrets"),
         },
-        paint(project.environment.style(), project.environment)
+        where_to(&place, &saved),
+        saved.changed
     ));
     Ok(())
 }

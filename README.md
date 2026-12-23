@@ -4,6 +4,7 @@
 
 - Runs any program with its secrets as environment variables: Node.js, Python, Go, Rust, Docker, anything
 - Separate values for development, staging and production
+- Your own development values, without changing anyone else's
 - Read access: people can use a secret without seeing its value in Cloak
 - History of every value, with restore
 - Works in scripts and with AI coding agents
@@ -40,10 +41,10 @@ npm install -g @cloakapp/cli
 Create a free account at [cloakapp.dev](https://cloakapp.dev), then:
 
 ```bash
-cloak login               # approve this computer in your browser
-cloak setup               # choose a workspace and environment for this folder
-cloak import .env         # upload the secrets you already have
-cloak run -- npm start    # start your app with them
+cloak login                 # approve this computer in your browser
+cloak setup                 # choose a workspace and environment for this folder
+cloak import .env -e dev    # upload the secrets you already have, for your team
+cloak run -- npm start      # start your app with them
 ```
 
 ## Commands
@@ -59,7 +60,18 @@ cloak run -- npm start    # start your app with them
 | `cloak set <NAME>` | Add or change a value, typed in or piped |
 | `cloak import <file>` | Import a `.env` file |
 
-Add `-w <workspace> -e <environment>` to use another environment than the folder's.
+Add `-w <workspace> -e <environment>` to use another environment than the folder's. `dev`, `stg` and `prod` are short for `development`, `staging` and `production`.
+
+## Your own development values
+
+Everyone starts with the team's development secrets and can use a different value for any of them. In development, `cloak set` and `cloak import` change only yours:
+
+```bash
+cloak set DATABASE_URL           # only for you
+cloak set DATABASE_URL -e dev    # for everyone
+```
+
+`cloak run` uses your value where you have one, and the team's for the rest. `cloak secrets --mine` lists what you set yourself. Staging and production have one value for everyone.
 
 ## Scripts and AI agents
 
@@ -76,7 +88,7 @@ An agent can list names with `cloak secrets` and start your app with `cloak run`
 
 ### How do I replace my .env file?
 
-Run `cloak import .env`, put `cloak run --` in front of your start command, and delete the file.
+Run `cloak import .env -e dev`, put `cloak run --` in front of your start command, and delete the file. Without `-e dev` the values are only for you.
 
 ### Does cloak write secrets to disk?
 

@@ -165,6 +165,7 @@ fn the_environment_can_be_chosen() {
     for arguments in [
         &["run", "-e", "production", "--", "sh", "-c", "printf $KEY"][..],
         &["run", "--env=production", "--", "sh", "-c", "printf $KEY"][..],
+        &["run", "-e", "prod", "--", "sh", "-c", "printf $KEY"][..],
     ] {
         assert_eq!(out(&cloak.run(arguments)), "live");
     }
@@ -368,6 +369,129 @@ fn agents_and_scripts_need_no_folder_and_no_questions() {
     assert_eq!(cloak.seen().len(), before + 1);
 }
 
+/// Someone who can edit: KEY is their own, SHARED is everyone's.
+fn own_and_shared(line: &str) -> (u16, String) {
+    let body = if line.starts_with("POST") {
+        r#"{"changed":1}"#.into()
+    } else if line.contains("/mine/versions/") {
+        r#"{"value":"my own"}"#.into()
+    } else if line.contains("/versions/") {
+        r#"{"value":"everyone's"}"#.into()
+    } else if line.ends_with("/mine") {
+        format!(
+            r#"{{"secrets":[{{"id":"{SECRET}","name":"KEY","version":2,"isSet":true,"isOwn":true}},{{"id":"{ID}","name":"SHARED","version":null,"isSet":true,"isOwn":false}}]}}"#
+        )
+    } else {
+        format!(
+            r#"{{"secrets":[{{"id":"{SECRET}","name":"KEY","version":1,"isSet":true}},{{"id":"{ID}","name":"SHARED","version":5,"isSet":true}}]}}"#
+        )
+    };
+    (200, body)
+}
+
+#[test]
+fn development_is_your_own_unless_you_name_it() {
+    let cloak = cloak("own", own_and_shared);
+    let posted_to = |arguments: &[&str]| {
+        let output = cloak.run(&[&["set", "KEY=1"], arguments].concat());
+        let line = cloak.seen().pop().unwrap().line;
+        let place = line.rsplit('/').next().unwrap().to_owned();
+        (place, out(&output))
+    };
+    let own = (
+        "mine".to_owned(),
+        "KEY is set in development (only you).\n".to_owned(),
+    );
+    let shared = |name: &str| (name.to_owned(), format!("KEY is set in {name}.\n"));
+    assert_eq!(posted_to(&[]), own);
+    assert_eq!(posted_to(&["--mine"]), own);
+    assert_eq!(posted_to(&["-w", ID, "--mine"]), own);
+    assert_eq!(posted_to(&["-e", "development"]), shared("development"));
+    assert_eq!(posted_to(&["-e", "production"]), shared("production"));
+    for (short, name) in [
+        ("dev", "development"),
+        ("stg", "staging"),
+        ("prod", "production"),
+    ] {
+        assert_eq!(posted_to(&["-e", short]), shared(name));
+    }
+
+    // A folder for another environment keeps to it, unless told otherwise.
+    let file = cloak.folder.join("cloak.toml");
+    fs::write(
+        file,
+        format!("workspace = '{ID}'\nenvironment = 'staging'\n"),
+    )
+    .unwrap();
+    assert_eq!(posted_to(&[]), shared("staging"));
+    assert_eq!(posted_to(&["--mine"]), own);
+
+    let before = cloak.seen().len();
+    let output = cloak.run(&["set", "KEY=1", "--mine", "-e", "staging"]);
+    assert!(!output.status.success());
+    assert_eq!(cloak.seen().len(), before);
+}
+
+#[test]
+fn getting_finds_what_programs_get() {
+    let cloak = cloak("effective", own_and_shared);
+    assert_eq!(out(&cloak.run(&["get", "KEY"])), "my own\n");
+    assert_eq!(out(&cloak.run(&["get", "SHARED"])), "everyone's\n");
+    assert_eq!(
+        out(&cloak.run(&["get", "KEY", "-e", "development"])),
+        "everyone's\n"
+    );
+    let output = cloak.run(&["get", "SHARED", "--mine"]);
+    assert!(err(&output).contains("no value of your own"));
+    assert_eq!(out(&cloak.run(&["secrets"])), "KEY\nSHARED\n");
+    assert_eq!(out(&cloak.run(&["secrets", "--mine"])), "KEY\n");
+}
+
+#[test]
+fn on_read_a_shared_value_stays_hidden() {
+    // To them development is their own, whichever way they ask.
+    fn reply(line: &str) -> (u16, String) {
+        if line.starts_with("POST") {
+            (200, r#"{"changed":1,"isPersonal":true}"#.into())
+        } else {
+            own_and_shared("GET /mine")
+        }
+    }
+    let cloak = cloak("read", reply);
+    for arguments in [
+        &["get", "SHARED"][..],
+        &["get", "SHARED", "-e", "development"][..],
+    ] {
+        let output = cloak.run(arguments);
+        assert!(!output.status.success());
+        assert!(err(&output).contains("cannot read it"), "{}", err(&output));
+    }
+    assert_eq!(
+        out(&cloak.run(&["set", "KEY=1", "-e", "development"])),
+        "KEY is set in development (only you).\n"
+    );
+}
+
+#[test]
+fn setup_only_takes_environments_that_are_open() {
+    let cloak = cloak("closed", |_| {
+        (
+            200,
+            format!(
+                r#"{{"email":"tom@northwindlabs.dev","workspaces":[{{"id":"{ID}","name":"Northwind Labs","suspended":false,"environments":["development"]}}]}}"#
+            ),
+        )
+    });
+    let setup = |environment| cloak.run(&["setup", "-w", "Northwind Labs", "-e", environment]);
+    let output = setup("production");
+    assert!(
+        err(&output).contains("access to production"),
+        "{}",
+        err(&output)
+    );
+    assert!(setup("development").status.success());
+}
+
 #[test]
 fn nothing_typed_changes_nothing() {
     let cloak = cloak("blank", secrets);
@@ -391,7 +515,7 @@ fn importing_sends_a_whole_file() {
     let output = cloak.run(&["import"]);
     assert_eq!(
         out(&output),
-        "Imported 2 secrets to development, 1 changed.\n"
+        "Imported 2 secrets to development (only you), 1 changed.\n"
     );
     assert!(
         cloak.seen()[0]
