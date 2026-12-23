@@ -1,7 +1,9 @@
 //! `cloak` starts programs with a team's secrets, without writing them to disk.
 
+mod agent;
 mod api;
 mod env_file;
+mod hide;
 mod login;
 mod project;
 mod ui;
@@ -49,6 +51,9 @@ enum Action {
     Run {
         #[command(flatten)]
         from: From,
+        /// What Cloak gave an AI to start one program. Hides the values in what it prints
+        #[arg(long, conflicts_with_all = ["workspace", "environment"])]
+        pass: Option<String>,
         /// Program and its arguments, after --
         #[arg(last = true, required = true)]
         program: Vec<OsString>,
@@ -158,7 +163,11 @@ fn main() -> ExitCode {
             workspace,
             environment,
         } => setup(workspace.as_deref(), environment),
-        Action::Run { from, program } => match run(&from, &program) {
+        Action::Run {
+            from,
+            pass,
+            program,
+        } => match run(&from, pass.as_deref(), &program) {
             Ok(code) => return code,
             Err(error) => Err(error),
         },
@@ -253,10 +262,14 @@ fn named<'a>(workspaces: &'a [Workspace], wanted: &str) -> Result<&'a Workspace>
     }
 }
 
-fn run(from: &From, program: &[OsString]) -> Result<ExitCode> {
+fn run(from: &From, pass: Option<&str>, program: &[OsString]) -> Result<ExitCode> {
     // All or nothing: without its secrets the program doesn't start at all.
-    let api = login::signed_in()?;
-    let values = api.values(&from.project(&api)?)?;
+    let values = if let Some(pass) = pass {
+        Api::new(None)?.values_for(pass)?
+    } else {
+        let api = login::signed_in()?;
+        api.values(&from.project(&api)?)?
+    };
     let [name, arguments @ ..] = program else {
         bail!("Give a program to run");
     };
@@ -264,8 +277,13 @@ fn run(from: &From, program: &[OsString]) -> Result<ExitCode> {
     command
         .args(arguments)
         .env_remove(login::TOKEN_VARIABLE)
-        .envs(values);
-    let error = match start(&mut command) {
+        .envs(&values);
+    let started = if pass.is_some() {
+        hide::run(&mut command, &values)
+    } else {
+        start(&mut command)
+    };
+    let error = match started {
         Ok(code) => return Ok(code),
         Err(error) => error,
     };

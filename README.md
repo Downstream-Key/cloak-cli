@@ -7,7 +7,7 @@
 - Your own development values, without changing anyone else's
 - Read access: people can use a secret without seeing its value in Cloak
 - History of every value, with restore
-- Works in scripts and with AI coding agents
+- AI access: choose which secrets an AI coding agent can use, and for how long
 - macOS, Linux and Windows
 
 ## Install
@@ -73,7 +73,21 @@ cloak set DATABASE_URL -e dev    # for everyone
 
 `cloak run` uses your value where you have one, and the team's for the rest. `cloak secrets --mine` lists what you set yourself. Staging and production have one value for everyone.
 
-## Scripts and AI agents
+## AI agents
+
+An AI gets access of its own, not your login. Add `https://cloakapp.dev/mcp` to it as an MCP server, for example in Claude Code:
+
+```bash
+claude mcp add --transport http cloak https://cloakapp.dev/mcp
+```
+
+When it signs in, Cloak opens in your browser. You choose the environments and secrets it can use, and when that ends. Anything you don't choose doesn't exist for it, not even the name.
+
+The AI then starts programs with `cloak run --pass <pass> -- <command>`. Each pass works once, and values are hidden in what the program prints. Values shorter than 6 characters, like `3000`, are not hidden. To read a value itself, it has to ask you every time.
+
+If an AI tool starts `cloak` without a pass, it refuses to use your login. It notices this from what the tool sets for its commands and from the programs above it. An AI that deliberately hides this could still use your login, because it runs as you. A program can also give away the secrets it was started with. So only give an AI secrets you are willing to risk.
+
+## Scripts
 
 With `-w` and `-e`, nothing is asked:
 
@@ -81,8 +95,6 @@ With `-w` and `-e`, nothing is asked:
 cloak run -w "My workspace" -e staging -- npm test
 cloak set APP_URL=https://staging.example.com -w "My workspace" -e staging
 ```
-
-An agent can list names with `cloak secrets` and start your app with `cloak run`, and neither prints a value. The program it starts can read its secrets, so give agents a development environment.
 
 ## Questions
 

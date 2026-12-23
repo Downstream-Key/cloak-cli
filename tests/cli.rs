@@ -4,6 +4,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
@@ -12,6 +13,19 @@ use std::thread;
 const ID: &str = "01a29e6d-76a4-7044-83da-7da3e849b596";
 const SECRET: &str = "01a29e6d-0000-7044-83da-7da3e849b596";
 const TOKEN: &str = "cloak_example";
+/// What AI tools set for the commands they run.
+const MARKS: [&str; 10] = [
+    "AI_AGENT",
+    "CLAUDECODE",
+    "CODEX_SANDBOX",
+    "CODEX_THREAD_ID",
+    "CODEX_CI",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "GEMINI_CLI",
+    "OPENCODE",
+    "COPILOT_CLI",
+    "CURSOR_AGENT",
+];
 
 #[derive(Clone, Debug)]
 struct Request {
@@ -78,10 +92,21 @@ fn cloak(name: &str, reply: fn(&str) -> (u16, String)) -> Cloak {
     let folder = std::env::temp_dir().join(format!("cloak-cli-{name}-{}", std::process::id()));
     fs::create_dir_all(&folder).unwrap();
     fs::write(folder.join("cloak.toml"), format!("workspace = '{ID}'\n")).unwrap();
-    Cloak { url, seen, folder }
+    let cloak = Cloak { url, seen, folder };
+    cloak.processes("");
+    cloak
 }
 
 impl Cloak {
+    /// What `ps` says is running. `$PPID` in it is the `cloak` that asks.
+    fn processes(&self, listed: &str) {
+        let bin = self.folder.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let ps = bin.join("ps");
+        fs::write(&ps, format!("#!/bin/sh\necho \"{listed}\"\n")).unwrap();
+        fs::set_permissions(&ps, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     fn command(&self, arguments: &[&str]) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_cloak"));
         command
@@ -89,7 +114,19 @@ impl Cloak {
             .current_dir(&self.folder)
             .env("CLOAK_URL", &self.url)
             .env("CLOAK_TOKEN", TOKEN)
+            // These tests may well be run by an AI. Only the ones about that say so.
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}",
+                    self.folder.join("bin").display(),
+                    std::env::var("PATH").unwrap()
+                ),
+            )
             .stdin(Stdio::null());
+        for mark in MARKS {
+            command.env_remove(mark);
+        }
         command
     }
 
@@ -157,6 +194,130 @@ fn a_program_gets_the_secrets_and_nothing_of_ours() {
         format!("GET /api/workspaces/{ID}/projects/main/development/values")
     );
     assert_eq!(request.authorization, format!("Bearer {TOKEN}"));
+}
+
+fn for_an_ai(line: &str) -> (u16, String) {
+    if line == "POST /api/ai/run" {
+        (
+            200,
+            r#"{"values":{"KEY":"sk_test_12345","PORT":"3000"}}"#.into(),
+        )
+    } else {
+        (200, "{}".into())
+    }
+}
+
+#[test]
+fn an_ai_runs_a_program_with_its_pass_and_never_sees_the_values() {
+    let cloak = cloak("pass", for_an_ai);
+    fs::remove_file(cloak.folder.join("cloak.toml")).unwrap();
+    let script = r#"printf 'key %s port %s\n' "$KEY" "$PORT"; echo "oops $KEY" >&2; printf '%s' "${CLOAK_TOKEN-unset}"; exit 7"#;
+    let output = cloak
+        .command(&["run", "--pass", "abc", "--", "sh", "-c", script])
+        .env("CLAUDECODE", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out(&output),
+        "key [KEY hidden] port 3000\nunset",
+        "{}",
+        err(&output)
+    );
+    assert_eq!(err(&output), "oops [KEY hidden]\n");
+    assert_eq!(output.status.code(), Some(7));
+    let [request] = &cloak.seen()[..] else {
+        panic!("one request")
+    };
+    assert_eq!(request.body, r#"{"pass":"abc"}"#);
+    // The person's own login isn't sent along.
+    assert_eq!(request.authorization, "");
+
+    // It says where, so the pass can't say something else.
+    for arguments in [&["-e", "production"][..], &["-w", ID, "-e", "staging"][..]] {
+        let all = [&["run", "--pass", "abc"], arguments, &["--", "true"]].concat();
+        assert!(!cloak.run(&all).status.success());
+    }
+    assert_eq!(cloak.seen().len(), 1);
+}
+
+#[test]
+fn stopping_cloak_stops_the_program_of_an_ai() {
+    let cloak = cloak("stop", for_an_ai);
+    let script = "trap 'echo stopped; exit 3' TERM; echo ready; while :; do sleep 0.05; done";
+    let mut child = cloak
+        .command(&["run", "--pass", "abc", "--", "sh", "-c", script])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    // What it prints comes through at once, not at the end.
+    assert_eq!(lines.next().unwrap().unwrap(), "ready");
+    Command::new("kill")
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    assert_eq!(lines.next().unwrap().unwrap(), "stopped");
+    assert_eq!(child.wait().unwrap().code(), Some(3));
+}
+
+#[test]
+fn a_used_pass_starts_nothing() {
+    for (name, reply, said) in [
+        (
+            "used",
+            (|_| (404, r#"{"error":"pass_gone"}"#.into())) as fn(&str) -> (u16, String),
+            "already used",
+        ),
+        (
+            "ended",
+            |_| (401, r#"{"error":"signed_out"}"#.into()),
+            "has ended or was revoked",
+        ),
+    ] {
+        let cloak = cloak(name, reply);
+        let output = cloak.run(&["run", "--pass", "abc", "--", "echo", "started"]);
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(out(&output), "");
+        assert!(err(&output).contains(said), "{}", err(&output));
+    }
+}
+
+#[test]
+fn an_ai_never_gets_the_login_of_the_person() {
+    let cloak = cloak("mark", values);
+    let refused = |output: &Output| {
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(out(output), "");
+        let said = err(output);
+        assert!(said.contains("cannot use your login"), "{said}");
+        assert!(said.contains(&format!("{}/mcp", cloak.url)), "{said}");
+    };
+    for arguments in [
+        &["run", "--", "echo", "started"][..],
+        &["secrets"][..],
+        &["get", "KEY"][..],
+        &["set", "KEY=1"][..],
+    ] {
+        for mark in MARKS {
+            refused(&cloak.command(arguments).env(mark, "1").output().unwrap());
+        }
+    }
+    // Also when it cleared the marks, but is still what started this.
+    cloak.processes("$PPID 20 cloak\n20 10 /bin/zsh\n10 1 /opt/homebrew/bin/claude");
+    refused(&cloak.run(&["run", "--", "echo", "started"]));
+    assert!(cloak.seen().is_empty());
+
+    cloak.processes("$PPID 20 cloak\n20 1 /bin/zsh\n10 1 /opt/homebrew/bin/claude");
+    assert_eq!(
+        out(&cloak.run(&["run", "--", "echo", "started"])),
+        "started\n"
+    );
+    let output = cloak
+        .command(&["run", "--", "echo", "started"])
+        .env("AI_AGENT", "")
+        .output()
+        .unwrap();
+    assert_eq!(out(&output), "started\n");
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! Talks to Cloak.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fmt;
 use std::time::Duration;
 
@@ -9,6 +10,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use ureq::Agent;
+use ureq::tls::{PemItem, RootCerts, TlsConfig, parse_pem};
 
 use crate::project::{Environment, Place, Project};
 
@@ -28,6 +30,23 @@ impl fmt::Display for Refused {
             let url = &self.url;
             return write!(f, "You are not signed in to {url}. Run `cloak login`.");
         }
+        if self.code == "blocked" {
+            let url = &self.url;
+            return write!(
+                f,
+                "Permission denied: a sandbox or proxy blocked the connection to {url}. Allow \
+                 it, then try again."
+            );
+        }
+        if self.code == "is_agent" {
+            let url = &self.url;
+            return write!(
+                f,
+                "An AI started this, so it cannot use your login. Connect the AI to Cloak at \
+                 {url}/mcp, where you choose what it can use. It then runs programs with \
+                 `cloak run --pass`."
+            );
+        }
         f.write_str(match self.code.as_str() {
             "forbidden" => "You do not have access to do this. Contact a workspace owner or admin.",
             "not_found" => "Not found. Run `cloak setup` if you are no longer in this workspace.",
@@ -45,6 +64,13 @@ impl fmt::Display for Refused {
             "too_large" => "This is too large. Import up to 1 MB at a time.",
             "too_many" => "Too many attempts. Try again later.",
             "request_gone" => "The request was denied or has expired. Run `cloak login` again.",
+            "access_ended" => {
+                "This AI's access has ended or was revoked. Sign in to Cloak again from the AI."
+            }
+            "pass_gone" => {
+                "This pass was already used or has expired. Call run_with_secrets again for a \
+                 new one."
+            }
             _ => "An unexpected error occurred. Try again.",
         })
     }
@@ -120,6 +146,11 @@ impl Api {
             .timeout_global(Some(Duration::from_secs(30)))
             // The API never redirects. Following one could send a login somewhere else.
             .max_redirects(0)
+            .tls_config(
+                TlsConfig::builder()
+                    .root_certs(trusted(std::env::var_os("SSL_CERT_FILE").as_deref()))
+                    .build(),
+            )
             .user_agent(concat!("cloak-cli/", env!("CARGO_PKG_VERSION")))
             .build()
             .into();
@@ -177,9 +208,10 @@ impl Api {
         }
         let code = serde_json::from_str::<Value>(&text)
             .ok()
-            .and_then(|reply| Some(reply.get("error")?.as_str()?.to_owned()))
-            .unwrap_or_default();
-        Err(self.refused(&code))
+            .and_then(|reply| Some(reply.get("error")?.as_str()?.to_owned()));
+        // Cloak always says why. Without that, it was something on the way there.
+        let on_the_way = if status == 403 { "blocked" } else { "" };
+        Err(self.refused(code.as_deref().unwrap_or(on_the_way)))
     }
 
     pub fn refused(&self, code: &str) -> anyhow::Error {
@@ -227,6 +259,22 @@ impl Api {
         Ok(reply.values)
     }
 
+    /// What an AI was given for one program. The pass is all it takes, and works once.
+    pub fn values_for(&self, pass: &str) -> Result<BTreeMap<String, String>> {
+        #[derive(Deserialize)]
+        struct Reply {
+            values: BTreeMap<String, String>,
+        }
+        let reply: Reply = self
+            .send("POST", "/ai/run", Some(&json!({ "pass": pass })))
+            .map_err(|error| match error.downcast_ref::<Refused>() {
+                // Not about the person's own login, which has no part in this.
+                Some(refused) if refused.code == "signed_out" => self.refused("access_ended"),
+                _ => error,
+            })?;
+        Ok(reply.values)
+    }
+
     pub fn secrets(&self, place: &Place) -> Result<Vec<Secret>> {
         #[derive(Deserialize)]
         struct Reply {
@@ -268,6 +316,24 @@ fn secrets_path(Project { workspace, .. }: &Project, rest: &str) -> String {
     format!("/workspaces/{workspace}/projects/main/{rest}")
 }
 
+/// Sandboxes and company networks that look into connections sign them with a certificate of
+/// their own, and name it here, like for most other tools. Without one it's the usual list.
+/// Whoever can set this could set `CLOAK_URL` too, so it gives nobody more than they had.
+fn trusted(file: Option<&OsStr>) -> RootCerts {
+    let text = file.and_then(|file| std::fs::read(file).ok());
+    let found: Vec<_> = parse_pem(&text.unwrap_or_default())
+        .filter_map(|item| match item {
+            Ok(PemItem::Certificate(certificate)) => Some(certificate),
+            _ => None,
+        })
+        .collect();
+    if found.is_empty() {
+        RootCerts::WebPki
+    } else {
+        found.into()
+    }
+}
+
 /// Which Cloak to use. Only from the person's own environment, never from a folder's
 /// `cloak.toml`: a downloaded project could send their login somewhere else.
 fn base_url() -> Result<String> {
@@ -293,7 +359,27 @@ fn is_safe(url: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_safe;
+    use super::{is_safe, trusted};
+    use ureq::tls::RootCerts;
+
+    #[test]
+    fn trusts_what_the_environment_names() {
+        let file = std::env::temp_dir().join(format!("cloak-certs-{}.pem", std::process::id()));
+        let count = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            match trusted(Some(file.as_os_str())) {
+                RootCerts::Specific(all) => all.len(),
+                _ => 0,
+            }
+        };
+        let one = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        assert_eq!(count(&format!("# a comment\n{one}{one}")), 2);
+        // Never nothing at all, and never less careful: then it's the usual list.
+        assert_eq!(count("not a certificate"), 0);
+        std::fs::remove_file(&file).unwrap();
+        assert!(matches!(trusted(Some(file.as_os_str())), RootCerts::WebPki));
+        assert!(matches!(trusted(None), RootCerts::WebPki));
+    }
 
     #[test]
     fn only_this_computer_goes_without_https() {
