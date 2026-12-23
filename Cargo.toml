@@ -1,6 +1,6 @@
 [package]
 name = "cloak-cli"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Command line tool for Cloak. Secret Management at Scale"
@@ -30,6 +30,10 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 toml = "1.2.3"
 ureq = { version = "3", features = ["json"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.7", default-features = false, features = ["process", "std"] }
+signal-hook = "0.3.18"
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 use keyring::Entry;
 
+use crate::agent;
 use crate::api::{Api, Refused};
 use crate::ui::{self, Style, paint};
 
@@ -29,9 +30,13 @@ fn saved(url: &str) -> Result<Option<String>> {
     }
 }
 
-/// Cloak, signed in as this computer.
+/// Cloak, signed in as this computer. Not for AIs: they get access of their own, which the
+/// person chose, and this login can do all that the person can.
 pub fn signed_in() -> Result<Api> {
     let api = Api::new(None)?;
+    if agent::started_this() {
+        return Err(api.refused("is_agent"));
+    }
     let token = match std::env::var(TOKEN_VARIABLE) {
         Ok(token) if !token.is_empty() => Some(token),
         _ => saved(&api.url)?,
