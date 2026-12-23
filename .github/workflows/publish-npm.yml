@@ -20,6 +20,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
@@ -30,8 +33,9 @@ jobs:
           path: artifacts
           merge-multiple: true
       - run: |
-          package=./artifacts/cloak-cli-npm-package.tar.gz
-          version=$(tar -xzOf "$package" package/package.json | jq -r .version)
+          tar -xzf artifacts/cloak-cli-npm-package.tar.gz
+          cp npm/run-cloak.js package/run-cloak.js
+          version=$(jq -r .version package/package.json)
           # Running a release again changes nothing.
           if npm view "@cloakapp/cli@$version" version 2>/dev/null | grep -q .; then exit 0; fi
-          npm publish "$package" --access public
+          npm publish ./package --access public

@@ -1,10 +1,17 @@
-# cloak
+# cloak: secrets manager CLI
 
-The command line tool for [Cloak](https://cloakapp.dev), the secrets manager for teams. It starts your programs with their secrets, without writing them to disk.
+**Secret Management at Scale.** `cloak` is the command line tool for [Cloak](https://cloakapp.dev), a secrets manager for API keys, database URLs and other environment variables. An alternative to `.env` files: it starts your programs with the secrets they need, so your team can stop passing files around.
+
+- Runs any program with its secrets as environment variables: Node.js, Python, Go, Rust, Docker, anything
+- Separate values for development, staging and production
+- Read access: people can use a secret without seeing its value in Cloak
+- History of every value, with restore
+- Works in scripts and with AI coding agents
+- macOS, Linux and Windows
 
 ## Install
 
-Mac and Linux:
+macOS and Linux:
 
 ```bash
 curl -fsSL https://cloakapp.dev/install.sh | sh
@@ -16,66 +23,86 @@ Windows, in PowerShell:
 irm https://cloakapp.dev/install.ps1 | iex
 ```
 
-With Homebrew or npm:
+Homebrew:
 
 ```bash
 brew install downstream-key/tap/cloak
+```
+
+npm:
+
+```bash
 npm install -g @cloakapp/cli
 ```
 
-Every download is on the [releases page](https://github.com/Downstream-Key/cloak-cli/releases). To check that one was built here, run `gh attestation verify <file> --repo Downstream-Key/cloak-cli`.
+## Quick start
 
-## Use
+Create a free account at [cloakapp.dev](https://cloakapp.dev), then:
 
 ```bash
-cloak login                         # sign in this computer
-cloak setup                         # choose the workspace and environment for this folder
-cloak run -- npm start              # start a program with its secrets
-cloak run -e production -- ./app    # with another environment's
-
-cloak secrets                       # list names, never values
-cloak set API_KEY                   # asks for the value
-cloak get API_KEY
-cloak import .env
-
-cloak logout
+cloak login               # approve this computer in your browser
+cloak setup               # choose a workspace and environment for this folder
+cloak import .env         # upload the secrets you already have
+cloak run -- npm start    # start your app with them
 ```
 
-### In scripts and with AI agents
+## Commands
 
-Nothing is asked when a command has all it needs. `-w` and `-e` replace the folder's `cloak.toml`:
+| Command | What it does |
+| --- | --- |
+| `cloak login` | Sign in this computer |
+| `cloak logout` | Sign it out |
+| `cloak setup` | Link this folder to a workspace and environment |
+| `cloak run -- <command>` | Start a program with its secrets |
+| `cloak secrets` | List secret names, without values |
+| `cloak get <NAME>` | Print one value |
+| `cloak set <NAME>` | Add or change a value, typed in or piped |
+| `cloak import <file>` | Import a `.env` file |
+
+Add `-w <workspace> -e <environment>` to use another environment than the folder's.
+
+## Scripts and AI agents
+
+With `-w` and `-e`, nothing is asked:
 
 ```bash
-cloak set RATE_LIMIT=20 -w "My workspace" -e staging
 cloak run -w "My workspace" -e staging -- npm test
+cloak set APP_URL=https://staging.example.com -w "My workspace" -e staging
 ```
 
-`NAME=VALUE` stays in the shell's history. For passwords and keys, use `cloak set NAME` and type the value or pipe it in.
+An agent can list names with `cloak secrets` and start your app with `cloak run`, and neither prints a value. The program it starts can read its secrets, so give agents a development environment.
 
-## How it works
+## Questions
 
-- `cloak login` opens a page where you check a code and approve the computer. You can sign it out again there, or with `cloak logout`.
-- The login is kept in the system keychain (macOS Keychain, Windows Credential Manager or the Secret Service on Linux). Where there is none, set `CLOAK_TOKEN`. Programs started by `cloak run` do not get it.
-- `cloak setup` writes a `cloak.toml` with the workspace's id and an environment. It contains nothing private, so it can be committed.
-- `cloak run` replaces variables of the same name. If it cannot get every secret, it stops without starting the program.
-- With Read access you can use secrets through `cloak run` without seeing them in Cloak. The program itself does get them, so only run programs you trust.
+### How do I replace my .env file?
 
-## Building it
+Run `cloak import .env`, put `cloak run --` in front of your start command, and delete the file.
 
-Needs Rust 1.88 or newer.
+### Does cloak write secrets to disk?
+
+`cloak run` doesn't. It passes them to the program as environment variables.
+
+### Can I commit cloak.toml?
+
+Yes. It holds a workspace id and an environment name, and nothing secret.
+
+### Where is my login kept?
+
+In the macOS Keychain, Windows Credential Manager or the Secret Service on Linux.
+
+### How are secrets encrypted?
+
+Values are encrypted before they are stored. Each project has its own key, which is locked by a master key kept outside the database. Secret names are not encrypted.
+
+### Is Cloak open source?
+
+This command line tool is, under Apache 2.0. The Cloak service is not.
+
+## Development
 
 ```bash
-cargo install --git https://github.com/Downstream-Key/cloak-cli
+cargo test
+CLOAK_URL=http://localhost:3000 cargo run -- login
 ```
 
-`CLOAK_URL` points it at another Cloak, such as `http://localhost:3000` during development. Only this computer can go without `https://`.
-
-To release a version, change it in `Cargo.toml`, merge that, and push a tag with the same number, such as `v0.1.0`. GitHub builds the downloads and publishes them, to Homebrew and npm too. The settings are in `dist-workspace.toml`.
-
-## Security
-
-Please do not open a public issue for a vulnerability. Use [private reporting](https://github.com/Downstream-Key/cloak-cli/security/advisories/new) instead.
-
-## License
-
-[Apache 2.0](LICENSE)
+[Report a vulnerability](https://github.com/Downstream-Key/cloak-cli/security/advisories/new) · [Apache 2.0](LICENSE)
