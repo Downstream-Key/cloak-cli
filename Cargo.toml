@@ -1,9 +1,9 @@
 [package]
 name = "cloak-cli"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
-description = "Command line tool for Cloak, the secrets manager for teams"
+description = "Command line tool for Cloak. Secret Management at Scale"
 license = "Apache-2.0"
 repository = "https://github.com/Downstream-Key/cloak-cli"
 homepage = "https://cloakapp.dev"
