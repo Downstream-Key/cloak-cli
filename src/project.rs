@@ -16,8 +16,11 @@ pub const FILE: &str = "cloak.toml";
 #[serde(rename_all = "lowercase")]
 pub enum Environment {
     #[default]
+    #[value(alias = "dev")]
     Development,
+    #[value(alias = "stg")]
     Staging,
+    #[value(alias = "prod")]
     Production,
 }
 
@@ -84,6 +87,24 @@ impl Project {
             toml::to_string(self)?
         );
         fs::write(folder.join(FILE), text).with_context(|| format!("Could not write {FILE}"))
+    }
+}
+
+/// Which values a command is about: those of an environment, which everyone shares, or a
+/// person's own. Programs get those instead of, or on top of, the ones in development.
+pub struct Place {
+    pub project: Project,
+    pub own: bool,
+}
+
+impl Place {
+    /// As it is in an address.
+    pub fn name(&self) -> String {
+        if self.own {
+            "mine".into()
+        } else {
+            self.project.environment.to_string()
+        }
     }
 }
 

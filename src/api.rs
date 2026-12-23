@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use ureq::Agent;
 
-use crate::project::Project;
+use crate::project::{Environment, Place, Project};
 
 const DEFAULT_URL: &str = "https://cloakapp.dev";
 
@@ -63,6 +63,16 @@ pub struct Workspace {
     pub id: String,
     pub name: String,
     pub suspended: bool,
+    /// Which they can start programs with. An older Cloak doesn't say.
+    environments: Option<Vec<String>>,
+}
+
+impl Workspace {
+    pub fn has(&self, environment: Environment) -> bool {
+        self.environments
+            .as_ref()
+            .is_none_or(|open| open.contains(&environment.to_string()))
+    }
 }
 
 #[derive(Deserialize)]
@@ -79,8 +89,22 @@ pub struct SignIn {
 pub struct Secret {
     pub id: String,
     pub name: String,
+    /// Without one, a value that's set is a shared one, seen among someone's own.
     pub version: Option<u32>,
     pub is_set: bool,
+    #[serde(default)]
+    pub is_own: bool,
+}
+
+/// What setting values came to.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Saved {
+    /// How many are different now.
+    pub changed: usize,
+    /// Whether they're only theirs. On Read that's so in development too.
+    #[serde(default)]
+    pub is_personal: bool,
 }
 
 pub struct Api {
@@ -198,66 +222,50 @@ impl Api {
         struct Reply {
             values: BTreeMap<String, String>,
         }
-        let reply: Reply = self.send("GET", &format!("{}/values", secrets_path(project)), None)?;
+        let path = secrets_path(project, &project.environment.to_string());
+        let reply: Reply = self.send("GET", &format!("{path}/values"), None)?;
         Ok(reply.values)
     }
 
-    pub fn secrets(&self, project: &Project) -> Result<Vec<Secret>> {
+    pub fn secrets(&self, place: &Place) -> Result<Vec<Secret>> {
         #[derive(Deserialize)]
         struct Reply {
             secrets: Option<Vec<Secret>>,
         }
-        let reply: Reply = self.send("GET", &secrets_path(project), None)?;
+        let path = secrets_path(&place.project, &place.name());
+        let reply: Reply = self.send("GET", &path, None)?;
         // It answers without a list when there's no access to the environment.
         reply.secrets.ok_or_else(|| self.refused("forbidden"))
     }
 
-    pub fn value(&self, project: &Project, secret: &Secret, version: u32) -> Result<String> {
+    pub fn value(&self, place: &Place, secret: &Secret, version: u32) -> Result<String> {
         #[derive(Deserialize)]
         struct Reply {
             value: String,
         }
-        let Project {
-            workspace,
-            environment,
-        } = project;
-        let id = &secret.id;
-        let reply: Reply = self.send(
-            "GET",
-            &format!(
-                "/workspaces/{workspace}/projects/main/secrets/{id}/{environment}/versions/{version}"
-            ),
-            None,
-        )?;
+        let path = secrets_path(
+            &place.project,
+            &format!("secrets/{}/{}/versions/{version}", secret.id, place.name()),
+        );
+        let reply: Reply = self.send("GET", &path, None)?;
         Ok(reply.value)
     }
 
-    /// Sets values, and returns how many are different now.
-    pub fn set(&self, project: &Project, values: &[(String, String)]) -> Result<usize> {
-        #[derive(Deserialize)]
-        struct Reply {
-            changed: usize,
-        }
+    pub fn set(&self, place: &Place, values: &[(String, String)]) -> Result<Saved> {
         let values: Vec<Value> = values
             .iter()
             .map(|(name, value)| json!({ "name": name, "value": value }))
             .collect();
-        let reply: Reply = self.send(
+        self.send(
             "POST",
-            &secrets_path(project),
+            &secrets_path(&place.project, &place.name()),
             Some(&json!({ "values": values, "replace": true })),
-        )?;
-        Ok(reply.changed)
+        )
     }
 }
 
-fn secrets_path(
-    Project {
-        workspace,
-        environment,
-    }: &Project,
-) -> String {
-    format!("/workspaces/{workspace}/projects/main/{environment}")
+fn secrets_path(Project { workspace, .. }: &Project, rest: &str) -> String {
+    format!("/workspaces/{workspace}/projects/main/{rest}")
 }
 
 /// Which Cloak to use. Only from the person's own environment, never from a folder's
