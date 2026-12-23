@@ -2,7 +2,30 @@
 
 The command line tool for [Cloak](https://cloakapp.dev), the secrets manager for teams. It starts your programs with their secrets, without writing them to disk.
 
-> Cloak has not launched yet, so there is nothing to sign in to for now.
+## Install
+
+Mac and Linux:
+
+```bash
+curl -fsSL https://cloakapp.dev/install.sh | sh
+```
+
+Windows, in PowerShell:
+
+```powershell
+irm https://cloakapp.dev/install.ps1 | iex
+```
+
+With Homebrew or npm:
+
+```bash
+brew install downstream-key/tap/cloak
+npm install -g @cloakapp/cli
+```
+
+Every download is on the [releases page](https://github.com/Downstream-Key/cloak-cli/releases). To check that one was built here, run `gh attestation verify <file> --repo Downstream-Key/cloak-cli`.
+
+## Use
 
 ```bash
 cloak login                         # sign in this computer
@@ -46,6 +69,8 @@ cargo install --git https://github.com/Downstream-Key/cloak-cli
 ```
 
 `CLOAK_URL` points it at another Cloak, such as `http://localhost:3000` during development. Only this computer can go without `https://`.
+
+To release a version, change it in `Cargo.toml`, merge that, and push a tag with the same number, such as `v0.1.0`. GitHub builds the downloads and publishes them, to Homebrew and npm too. The settings are in `dist-workspace.toml`.
 
 ## Security
 

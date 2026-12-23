@@ -1,8 +1,7 @@
 name: CI
 
+# Pull requests only: a merge has already passed these.
 on:
-  push:
-    branches: [main]
   pull_request:
 
 permissions:
