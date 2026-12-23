@@ -6,7 +6,12 @@ rust-version = "1.88"
 description = "Command line tool for Cloak, the secrets manager for teams"
 license = "Apache-2.0"
 repository = "https://github.com/Downstream-Key/cloak-cli"
+homepage = "https://cloakapp.dev"
+# Not on crates.io. The next part still has it built for every release.
 publish = false
+
+[package.metadata.dist]
+dist = true
 
 [[bin]]
 name = "cloak"
@@ -36,3 +41,7 @@ pedantic = { level = "warn", priority = -1 }
 lto = true
 codegen-units = 1
 strip = true
+
+# The name dist builds releases with.
+[profile.dist]
+inherits = "release"

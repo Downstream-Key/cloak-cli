@@ -1,0 +1,37 @@
+name: Publish to npm
+
+# Called by release.yml.
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  # How npm knows this is our release: it trusts this repository's release.yml, so there's
+  # no token to keep. Only works on GitHub's own machines.
+  id-token: write
+
+jobs:
+  publish:
+    if: ${{ !fromJson(inputs.plan).announcement_is_prerelease }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: artifacts-*
+          path: artifacts
+          merge-multiple: true
+      - run: |
+          package=./artifacts/cloak-cli-npm-package.tar.gz
+          version=$(tar -xzOf "$package" package/package.json | jq -r .version)
+          # Running a release again changes nothing.
+          if npm view "@cloakapp/cli@$version" version 2>/dev/null | grep -q .; then exit 0; fi
+          npm publish "$package" --access public
