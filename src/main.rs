@@ -5,6 +5,7 @@ mod api;
 mod env_file;
 mod hide;
 mod login;
+mod program;
 mod project;
 mod ui;
 
@@ -273,7 +274,7 @@ fn run(from: &From, pass: Option<&str>, program: &[OsString]) -> Result<ExitCode
     let [name, arguments @ ..] = program else {
         bail!("Give a program to run");
     };
-    let mut command = Command::new(name);
+    let mut command = program::command(name);
     command
         .args(arguments)
         .env_remove(login::TOKEN_VARIABLE)
