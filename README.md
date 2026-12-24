@@ -83,7 +83,7 @@ claude mcp add --transport http cloak https://cloakapp.dev/mcp
 
 When it signs in, Cloak opens in your browser. You choose the environments and secrets it can use, and when that ends. Anything you don't choose doesn't exist for it, not even the name.
 
-The AI then starts programs with `cloak run --pass <pass> -- <command>`. Each pass works once, and values are hidden in what the program prints. Values shorter than 6 characters, like `3000`, are not hidden. To read a value itself, it has to ask you every time.
+The AI then starts programs with `cloak run --pass <pass> -- <command>`. Each pass works once, and values are hidden in what the program prints. Values shorter than 6 characters are hidden as words of their own: `3000` in `port 3000`, but not in `13000`. To read a value itself, it has to ask you every time.
 
 If an AI agent starts `cloak` without a pass, it refuses to use your login. It notices this from what the agent sets for its commands and from the programs above it. An AI that deliberately hides this could still use your login, because it runs as you. A program can also give away the secrets it was started with. So only give an AI secrets you are willing to risk.
 
