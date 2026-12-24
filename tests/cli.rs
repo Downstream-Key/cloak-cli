@@ -219,7 +219,7 @@ fn an_ai_runs_a_program_with_its_pass_and_never_sees_the_values() {
         .unwrap();
     assert_eq!(
         out(&output),
-        "key [KEY hidden] port 3000\nunset",
+        "key [KEY hidden] port [PORT hidden]\nunset",
         "{}",
         err(&output)
     );
