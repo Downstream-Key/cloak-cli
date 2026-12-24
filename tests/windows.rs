@@ -99,6 +99,7 @@ fn npm_starts() {
     let output = run(&folder, &["npm", "--version"]);
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{error}");
-    assert!(!output.stdout.is_empty());
+    let version = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(version.trim().split('.').count(), 3, "{version}");
     fs::remove_dir_all(folder).unwrap();
 }
